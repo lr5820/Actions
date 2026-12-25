@@ -1,0 +1,25 @@
+# Docker 及 Docker 管理器
+CONFIG_PACKAGE_docker=y
+CONFIG_PACKAGE_dockerd=y
+CONFIG_PACKAGE_docker-compose=y
+CONFIG_PACKAGE_luci-app-docker=y
+CONFIG_PACKAGE_luci-app-dockerman=y
+
+# USB 无线网卡驱动
+#   kmod-rtl8188eu  : RTL8188EU / RTL8188EUS / RTL8188ETV
+#   kmod-rtl8xxxu   : RTL8188FU / RTL8188FTV / RTL8723BU / RTL8188EU 等（内核 backports 自带）
+#   kmod-rtw88-8821au : RTL8821AU
+#   kmod-rtw88-8821cu : RTL8821CU（原配置已启用）
+#   kmod-rtw88-8723du : RTL8723DU
+#   kmod-rtw88-8822bu : RTL8822BU
+#   kmod-aic8800-usb  : AIC8800（原配置已启用）
+CONFIG_PACKAGE_kmod-rtl8188eu=y
+CONFIG_PACKAGE_kmod-rtw88-8821au=y
+CONFIG_PACKAGE_kmod-rtw88-8723du=y
+CONFIG_PACKAGE_kmod-rtw88-8822bu=y
+CONFIG_PACKAGE_rtl8188eu-firmware=y
+CONFIG_PACKAGE_rtl8188fu-firmware=y
+CONFIG_PACKAGE_rtl8723bu-firmware=y
+CONFIG_PACKAGE_rtl8723de-firmware=y
+CONFIG_PACKAGE_rtl8821a-firmware=y
+CONFIG_PACKAGE_rtl8822be-firmware=y

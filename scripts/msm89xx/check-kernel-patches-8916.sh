@@ -116,7 +116,7 @@ check_count hack-7.4 2 "$NH"
 K74_EXTRA=$(printf '%s\n' "$TP" | grep -cE '/100[0-4]-')
 check_count patches-7.4 $((16 + K74_EXTRA)) "$NTP"
 check_count toolchain 1 "$NTC"
-check_count ath 12 "$NATH"
+check_count ath $((12 + 1)) "$NATH"
 
 mkdir -p "$WORK/t1"
 tar -xf "$TARBALL" -C "$WORK/t1" || { echo "::error::extract failed" >&2; exit 2; }

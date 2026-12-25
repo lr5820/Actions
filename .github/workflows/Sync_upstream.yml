@@ -1,0 +1,76 @@
+name: Sync_upstream
+
+# 每周自动同步一次上游 xuxin1955/Actions：
+#   - 上游 main 有更新时，合入上游代码并重新套用本地定制（只编译 jz02v10 + w001、
+#     docker/dockerman、USB 无线网卡驱动、WCN3620 修复、无 SIM 关机、断网重启）；
+#   - 同步后若确实有新提交，自动触发一次 Build_imm_8916 固件编译；
+#   - 上游一周都没有更新时，不触发编译。
+on:
+  schedule:
+    - cron: '0 16 * * 6'   # 每周六 16:00 UTC = 每周日 00:00 北京时间
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: ' ← 忽略上次同步记录，强制重新同步上游'
+        required: false
+        default: false
+        type: boolean
+      force_build:
+        description: ' ← 即使上游无更新也触发一次固件编译'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream and re-apply customisations
+        id: sync
+        env:
+          FORCE_SYNC: ${{ inputs.force_sync && '1' || '0' }}
+        run: |
+          python3 .github/sync_upstream.py
+
+      - name: Commit and push changes
+        if: steps.sync.outputs.updated == 'true'
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no file changes after sync"
+          else
+            git commit -m "chore: sync upstream xuxin1955/Actions @ ${{ steps.sync.outputs.sha }}"
+            git push origin HEAD:"${{ github.ref_name }}"
+          fi
+          echo "SYNC_UPDATED=true" >> "$GITHUB_ENV"
+
+      - name: Trigger firmware build
+        if: steps.sync.outputs.updated == 'true' || inputs.force_build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          echo "trigger Build_imm_8916.yml on ${REPO} (upstream ${{ steps.sync.outputs.sha }})"
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/dispatches" \
+            -d "{\"event_type\":\"upstream-update\",\"client_payload\":{\"sha\":\"${{ steps.sync.outputs.sha }}\"}}"

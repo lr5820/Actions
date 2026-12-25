@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# net_guard: 断网自动重启守护
+# 连续 5 次（默认每 300 秒一轮）检测到「上级路由 ping 不通且外网 ping 不通」
+# 则重启系统。逻辑在 /usr/sbin/net_guard，配置在 /etc/config/net_guard。
+
+START=95
+USE_PROCD=1
+
+start_service() {
+	[ -f /usr/sbin/net_guard ] || return 0
+	procd_open_instance
+	procd_set_param command /bin/sh /usr/sbin/net_guard
+	procd_set_param respawn 3600 5 10
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}

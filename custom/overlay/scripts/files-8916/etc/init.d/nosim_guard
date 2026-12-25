@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# nosim_guard: 开机无 SIM 卡保护
+# 开机后检测 SIM 卡，连续 5 分钟（默认）未检测到 SIM 则关闭基带、停止 4G 相关
+# 服务并关闭 4G 接口。逻辑在 /usr/sbin/nosim_guard，配置在 /etc/config/nosim_guard。
+
+START=99
+USE_PROCD=1
+
+start_service() {
+	[ -x /usr/sbin/nosim_guard ] || [ -f /usr/sbin/nosim_guard ] || return 0
+	procd_open_instance
+	procd_set_param command /bin/sh /usr/sbin/nosim_guard
+	procd_set_param respawn 3600 5 10
+	procd_set_param stdout 0
+	procd_set_param stderr 0
+	procd_close_instance
+}
+
+stop_service() {
+	rm -f /var/run/nosim_guard.down
+}

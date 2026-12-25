@@ -1,0 +1,153 @@
+#!/bin/sh
+# net_guard - 断网自动重启（替代旧版 taskplanhandler disrereboot）
+#
+# 判定规则（每 interval 秒一轮，默认 300 秒）：
+#   1) 先 ping 上级路由（桥接网关；默认自动取默认网关，也可在配置里写死）
+#   2) 上级路由 ping 不通时，再 ping 外网（默认 223.5.5.5、114.114.114.114）
+#   3) 只有「上级路由不通 且 外网也不通」才计一次失败；
+#      任一侧能 ping 通（例如 4G 在线、只是上级路由/WiFi 抖动）都会清零计数
+#   4) 连续 fail_threshold 次（默认 5 次）失败则同步磁盘并重启系统
+#
+# 配置：/etc/config/net_guard
+#   option enabled        '1'
+#   option interval       '300'
+#   option fail_threshold '5'
+#   option boot_delay     '180'
+#   option upstream       ''                    上级路由IP，留空自动探测
+#   option external       '223.5.5.5 114.114.114.114'
+
+LOG=/tmp/net_guard.log
+GWCACHE=/var/run/net_guard.gw
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+	logger -t net_guard "$*" 2>/dev/null
+	if [ -f "$LOG" ] && [ "$(wc -l < "$LOG" 2>/dev/null || echo 0)" -gt 300 ]; then
+		tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+	fi
+}
+
+cfg() {
+	v=$(uci -q get "net_guard.main.$1" 2>/dev/null)
+	if [ -n "$v" ]; then
+		echo "$v"
+	else
+		echo "$2"
+	fi
+}
+
+ENABLED=$(cfg enabled 1)
+INTERVAL=$(cfg interval 300)
+THRESHOLD=$(cfg fail_threshold 5)
+BOOT_DELAY=$(cfg boot_delay 180)
+UPSTREAM=$(cfg upstream '')
+EXTERNAL=$(cfg external '223.5.5.5 114.114.114.114')
+
+case "$ENABLED" in
+	0|no|false|off)
+		log "disabled by config"
+		exit 0
+		;;
+esac
+case "$INTERVAL" in ''|*[!0-9]*) INTERVAL=300 ;; esac
+case "$THRESHOLD" in ''|*[!0-9]*) THRESHOLD=5 ;; esac
+[ "$THRESHOLD" -lt 1 ] && THRESHOLD=5
+case "$BOOT_DELAY" in ''|*[!0-9]*) BOOT_DELAY=180 ;; esac
+[ "$INTERVAL" -lt 30 ] && INTERVAL=30
+
+# 自动探测上级路由网关：优先非 wwan（4G）接口的默认网关，也就是桥接的上级路由
+find_upstream() {
+	gw=$(ip -4 route show default 2>/dev/null | awk '
+		{
+			v = ""; d = "";
+			for (i = 1; i <= NF; i++) {
+				if ($i == "via") v = $(i + 1);
+				if ($i == "dev") d = $(i + 1);
+			}
+			if (v == "") next;
+			if (d !~ /^wwan/) { print v; found = 1; exit }
+			if (first == "") first = v;
+		}
+		END { if (!found && first != "") print first }
+	' | head -n 1)
+	if [ -n "$gw" ]; then
+		echo "$gw"
+		return 0
+	fi
+	# 默认路由还没有时，尝试 lan 接口的 route 表（静态网关场景）
+	gw=$(ubus call network.interface.lan status 2>/dev/null | \
+		jsonfilter -e '@.route[*].nexthop' 2>/dev/null | \
+		grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+	if [ -n "$gw" ]; then
+		echo "$gw"
+		return 0
+	fi
+	return 1
+}
+
+ping_ok() {
+	# -c 3 -W 2：和旧版 taskplanhandler 一致，给 2.4G WiFi 抖动留一点余量
+	ping -c 3 -W 2 "$1" >/dev/null 2>&1
+}
+
+log "start (interval=${INTERVAL}s threshold=${THRESHOLD} boot_delay=${BOOT_DELAY}s upstream='${UPSTREAM:-auto}' external='${EXTERNAL}')"
+sleep "$BOOT_DELAY"
+
+fail=0
+while :; do
+	# 确定上级路由 IP：配置优先，否则自动探测，探测失败沿用上次成功结果
+	UP="$UPSTREAM"
+	if [ -z "$UP" ]; then
+		UP=$(find_upstream 2>/dev/null)
+		if [ -n "$UP" ]; then
+			echo "$UP" > "$GWCACHE" 2>/dev/null
+		else
+			UP=$(cat "$GWCACHE" 2>/dev/null)
+		fi
+	fi
+
+	up_ok=1
+	if [ -n "$UP" ]; then
+		for t in $UP; do
+			if ping_ok "$t"; then
+				up_ok=0
+				break
+			fi
+		done
+	fi
+	ext_ok=1
+	for t in $EXTERNAL; do
+		if ping_ok "$t"; then
+			ext_ok=0
+			break
+		fi
+	done
+
+	if [ -z "$UP" ]; then
+		# 从未拿到过上级路由（例如纯 4G 设备，没有桥接网关）：
+		# 无法判断“上级路由 ping 不通”，不计数
+		[ "$fail" -gt 0 ] && log "upstream unknown, reset fail=$fail"
+		fail=0
+	elif [ "$up_ok" = "0" ]; then
+		[ "$fail" -gt 0 ] && log "upstream $UP reachable, reset fail=$fail"
+		fail=0
+	elif [ "$ext_ok" = "0" ]; then
+		[ "$fail" -gt 0 ] && log "upstream $UP unreachable but internet ok, reset fail=$fail"
+		fail=0
+	else
+		fail=$((fail + 1))
+		log "upstream($UP) unreachable and internet($EXTERNAL) unreachable ($fail/$THRESHOLD)"
+		if [ "$fail" -ge "$THRESHOLD" ]; then
+			log "reboot triggered: $fail consecutive checks failed"
+			sync
+			reboot
+			sleep 5
+			# reboot 未生效时兜底
+			echo b > /proc/sysrq-trigger 2>/dev/null
+			sleep 10
+			fail=0
+		fi
+	fi
+
+	sleep "$INTERVAL"
+done

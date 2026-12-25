@@ -1,0 +1,31 @@
+#!/bin/sh
+# 更换 WCN3620 驱动后 wiphy 可能注册为 phy0/phy1/phy2 等，
+# 不能把 trigger 写死成 phy0rx（写不存在会失败，LED 常灭）。
+# 动态读取 /sys/class/ieee80211/ 下实际 phy 编号，并在 wwan 上联时也绑定。
+
+GREEN="/sys/class/leds/green:wlan"
+
+find_phy() {
+    for p in /sys/class/ieee80211/phy*; do
+        [ -e "$p" ] || continue
+        basename "$p"
+        return 0
+    done
+    return 1
+}
+
+case "$INTERFACE" in
+    lan|wwan)
+        [ -d "$GREEN" ] || exit 0
+        case "$ACTION" in
+            ifup)
+                PHY=$(find_phy) || PHY=phy0
+                echo "${PHY}rx" > "$GREEN/trigger" 2>/dev/null || echo none > "$GREEN/trigger"
+                ;;
+            ifdown)
+                echo none > "$GREEN/trigger"
+                echo 0 > "$GREEN/brightness"
+                ;;
+        esac
+        ;;
+esac

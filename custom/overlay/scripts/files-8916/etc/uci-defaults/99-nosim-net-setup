@@ -1,0 +1,16 @@
+#!/bin/sh
+
+chmod 755 /etc/init.d/nosim_guard /etc/init.d/net_guard 2>/dev/null
+chmod 755 /usr/sbin/nosim_guard /usr/sbin/net_guard 2>/dev/null
+chmod 755 /etc/hotplug.d/iface/99-wifi-led 2>/dev/null
+
+[ -x /etc/init.d/nosim_guard ] && /etc/init.d/nosim_guard enable
+[ -x /etc/init.d/net_guard ] && /etc/init.d/net_guard enable
+
+# 若固件里存在旧版 taskplan 的断网重启任务，去掉，避免与 net_guard 重复触发重启
+if [ -f /etc/crontabs/root ] && grep -q 'taskplanhandler disrereboot' /etc/crontabs/root; then
+	sed -i '/taskplanhandler disrereboot/d' /etc/crontabs/root
+	[ -x /etc/init.d/cron ] && /etc/init.d/cron restart
+fi
+
+exit 0

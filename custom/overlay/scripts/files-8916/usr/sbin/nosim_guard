@@ -1,0 +1,213 @@
+#!/bin/sh
+# nosim_guard - 开机无 SIM 保护
+#
+# 开机后持续检测 SIM 卡：若连续 wait 秒（默认 300 秒 = 5 分钟）都未检测到
+# SIM 卡，则关闭基带（只停 modem 的 remoteproc，绝不碰 wcnss/wifi）、停止 4G
+# 相关服务并把 4G 接口置为 down，避免无卡时 ModemManager/simadmin 反复拉起
+# 基带空转、反复拨号。
+#
+# 若在等待期间插入 SIM 卡并被识别到，则不执行任何关闭动作。
+# 关闭基带后本脚本保持静默（不主动恢复）；插卡后重启系统，或执行
+#   /etc/init.d/nosim_guard restart
+# 即可重新开始一轮检测。
+#
+# 配置：/etc/config/nosim_guard
+#   option enabled      '1'    是否启用
+#   option wait         '300'  无 SIM 连续多久后关闭基带（秒）
+#   option poll         '15'   检测间隔（秒）
+#   option probe_enable '1'    检测期间若 ModemManager 中 modem 处于 disabled，
+#                              是否临时 enable 以识别热插入的 SIM（1=是）
+
+LOG=/tmp/nosim_guard.log
+FLAG=/var/run/nosim_guard.down
+UNBOUND=/var/run/nosim_guard.rproc_unbound
+MSS_DRV=/sys/bus/platform/drivers/qcom-q6v5-mss
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+	logger -t nosim_guard "$*" 2>/dev/null
+	if [ -f "$LOG" ] && [ "$(wc -l < "$LOG" 2>/dev/null || echo 0)" -gt 300 ]; then
+		tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+	fi
+}
+
+cfg() {
+	v=$(uci -q get "nosim_guard.main.$1" 2>/dev/null)
+	if [ -n "$v" ]; then
+		echo "$v"
+	else
+		echo "$2"
+	fi
+}
+
+ENABLED=$(cfg enabled 1)
+WAIT=$(cfg wait 300)
+POLL=$(cfg poll 15)
+PROBE_ENABLE=$(cfg probe_enable 1)
+
+case "$ENABLED" in
+	0|no|false|off)
+		log "disabled by config"
+		exit 0
+		;;
+esac
+case "$WAIT" in ''|*[!0-9]*) WAIT=300 ;; esac
+case "$POLL" in ''|*[!0-9]*) POLL=15 ;; esac
+[ "$POLL" -lt 5 ] && POLL=5
+
+# 判断当前是否有 SIM 卡。返回 0=有卡，1=无卡/未知。
+sim_present() {
+	# 1) openstick simadmin 自带的检测（20 秒缓存，mmcli key-value 解析）
+	if [ -x /usr/bin/simadmin-simstate ]; then
+		/usr/bin/simadmin-simstate >/dev/null 2>&1 && return 0
+	fi
+	# 2) 直接问 ModemManager
+	if command -v mmcli >/dev/null 2>&1; then
+		sim=$(timeout 8 mmcli -m any --output-keyvalue 2>/dev/null | \
+			sed -n 's/^modem\.generic\.sim *: *//p' | head -n 1)
+		case "$sim" in
+			*/SIM/*) return 0 ;;
+		esac
+	fi
+	# 3) QMI UIM 兜底：modem 被 ModemManager disable 时 mmcli 看不到 SIM
+	if [ -c /dev/wwan0qmi0 ] && command -v qmicli >/dev/null 2>&1; then
+		if timeout 10 qmicli -d /dev/wwan0qmi0 --uim-get-card-status 2>/dev/null | \
+			grep -qi "card state: *'present'"; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
+modem_state() {
+	timeout 8 mmcli -m any --output-keyvalue 2>/dev/null | \
+		sed -n 's/^modem\.generic\.state *: *//p' | head -n 1
+}
+
+# ModemManager 中 modem 被禁用时，临时 enable 一下以便识别热插入的 SIM
+# （45 秒内最多 enable 一次，避免和 simadmin-nosim 反复拉锯）
+LAST_PROBE=0
+probe_enable() {
+	[ "$PROBE_ENABLE" = "1" ] || return 0
+	command -v mmcli >/dev/null 2>&1 || return 0
+	now=$(date +%s)
+	[ $((now - LAST_PROBE)) -lt 45 ] && return 0
+	st=$(modem_state)
+	case "$st" in
+		disabled)
+			LAST_PROBE=$now
+			timeout 10 mmcli -m any --enable >/dev/null 2>&1
+			;;
+	esac
+}
+
+is_4g_proto() {
+	case "$1" in
+		modemmanager|qmi|mbim|ncm|3g|directip|wwan) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+stop_4g_interfaces() {
+	ifn_list=$(ubus list 2>/dev/null | sed -n 's/^network\.interface\.\([^.]*\)$/\1/p')
+	for ifn in $ifn_list; do
+		case "$ifn" in loopback|lan) continue ;; esac
+		proto=$(uci -q get "network.$ifn.proto" 2>/dev/null)
+		dev=$(uci -q get "network.$ifn.device" 2>/dev/null)
+		if ! is_4g_proto "$proto"; then
+			case "$dev" in
+				*wwan*) ;;
+				*) continue ;;
+			esac
+		fi
+		ifdown "$ifn" >/dev/null 2>&1 || ubus call "network.interface.$ifn" down >/dev/null 2>&1
+		log "interface $ifn down (proto=${proto:-none} dev=${dev:-none})"
+	done
+	for dev in $(ls /sys/class/net 2>/dev/null | grep -E '^wwan'); do
+		ip link set dev "$dev" down 2>/dev/null
+		log "netdev $dev set down"
+	done
+}
+
+stop_4g_services() {
+	for svc in simadmin simadmin-imsd simadmin-watchdog simadmin-nosim simadmin-data qmi-modem-410-init modemmanager qmi_auto_activate; do
+		[ -x "/etc/init.d/$svc" ] || continue
+		/etc/init.d/$svc stop >/dev/null 2>&1
+		log "service $svc stopped"
+	done
+}
+
+stop_baseband() {
+	done_any=0
+	for rp in /sys/class/remoteproc/remoteproc*; do
+		[ -e "$rp/name" ] || continue
+		name=$(tr 'A-Z' 'a-z' < "$rp/name" 2>/dev/null)
+		case "$name" in
+			*mss*|*modem*) ;;
+			*) continue ;;
+		esac
+		done_any=1
+		state=$(cat "$rp/state" 2>/dev/null)
+		if [ "$state" != "offline" ]; then
+			echo stop > "$rp/state" 2>/dev/null
+			i=0
+			while [ "$i" -lt 8 ]; do
+				state=$(cat "$rp/state" 2>/dev/null)
+				[ "$state" = "offline" ] && break
+				i=$((i + 1))
+				sleep 1
+			done
+			log "baseband ${rp##*/} ($name): $state"
+		fi
+		if [ "$(cat "$rp/state" 2>/dev/null)" != "offline" ]; then
+			# stop 不生效时解绑 mss 平台驱动（彻底断电，重新绑定/重启后恢复）
+			for pdev in "$MSS_DRV"/*.remoteproc; do
+				[ -e "$pdev" ] || continue
+				pname=${pdev##*/}
+				if echo "$pname" > "$MSS_DRV/unbind" 2>/dev/null; then
+					echo "$pname" > "$UNBOUND"
+					log "baseband unbind $pname (remoteproc stop failed)"
+				fi
+			done
+		fi
+	done
+	[ "$done_any" = "0" ] && log "no modem remoteproc matched (mss/modem)"
+}
+
+shutdown_4g() {
+	stop_4g_interfaces
+	stop_4g_services
+	stop_baseband
+	touch "$FLAG"
+}
+
+missing=0
+down=0
+log "start (wait=${WAIT}s poll=${POLL}s probe_enable=${PROBE_ENABLE})"
+while :; do
+	if sim_present; then
+		if [ "$down" = "1" ]; then
+			# 关闭后不会再探测到 SIM，这里仅作兜底
+			log "SIM detected after shutdown, clear flag"
+			down=0
+			missing=0
+			rm -f "$FLAG"
+		else
+			log "SIM detected within ${missing}s, keep baseband on"
+			while :; do sleep 3600; done
+		fi
+	fi
+
+	missing=$((missing + POLL))
+
+	if [ "$down" = "0" ]; then
+		probe_enable
+		if [ "$missing" -ge "$WAIT" ]; then
+			log "no SIM detected for ${missing}s (>= ${WAIT}s), shutting down baseband and 4G services"
+			shutdown_4g
+			down=1
+			log "shutdown done, baseband stays off until reboot or /etc/init.d/nosim_guard restart"
+		fi
+	fi
+	sleep "$POLL"
+done

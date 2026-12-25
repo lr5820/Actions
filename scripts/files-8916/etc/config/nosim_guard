@@ -1,0 +1,5 @@
+config nosim_guard 'main'
+	option enabled '1'
+	option wait '300'
+	option poll '15'
+	option probe_enable '1'

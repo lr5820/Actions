@@ -1,0 +1,85 @@
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -1502,6 +1502,9 @@
+ 
+ 	ieee80211_hw_set(wcn->hw, TIMING_BEACON_ONLY);
+ 	ieee80211_hw_set(wcn->hw, AMPDU_AGGREGATION);
++	if (wcn->rf_id == RF_IRIS_WCN3620)
++		wcn36xx_info("rf_id 0x%x: WCN3620 powersave suppressed (SUPPORTS_PS off)\n",
++			     wcn->rf_id);
+ 	ieee80211_hw_set(wcn->hw, SIGNAL_DBM);
+ 	ieee80211_hw_set(wcn->hw, HAS_RATE_CONTROL);
+ 	ieee80211_hw_set(wcn->hw, SINGLE_SCAN_ON_ALL_BANDS);
+--- a/drivers/net/wireless/ath/wcn36xx/smd.c
++++ b/drivers/net/wireless/ath/wcn36xx/smd.c
+@@ -22,6 +22,7 @@
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
+ #include <linux/rpmsg.h>
++#include <linux/module.h>
+ #include "smd.h"
+ #include "firmware.h"
+ 
+@@ -36,6 +37,29 @@
+ 	.value = val \
+ }
+ 
++/*
++ * Disable station powersave for WCN3620. The 3620 firmware can park the radio
++ * in a powersave state that is not reliably woken by host traffic, which
++ * stalls beacon transmission and receive. Keep the old behaviour available for
++ * A/B testing via the module parameter.
++ */
++bool wcn3620_disable_ps = true;
++module_param(wcn3620_disable_ps, bool, 0644);
++MODULE_PARM_DESC(wcn3620_disable_ps,
++		 "Disable WCN3620 station powersave feature (default: true)");
++
++/*
++ * Firmware rate-adaptation start rate, sent as
++ * ENABLE_DYNAMIC_RA_START_RATE when the MAC starts. -1 keeps the table
++ * default (133, MCS 5). 135 (MCS 7) froze WCN3620 firmware after ~35 s of
++ * traffic on real hardware, so it is not the default; set it only for
++ * experiments. The WCN3680 table is never overridden.
++ */
++static int ra_start_rate = -1;
++module_param(ra_start_rate, int, 0644);
++MODULE_PARM_DESC(ra_start_rate,
++		 "WCN3620 RA start rate (-1 keeps table default, 135 = MCS 7)");
++
+ static struct wcn36xx_cfg_val wcn36xx_cfg_vals[] = {
+ 	WCN36XX_CFG_VAL(CURRENT_TX_ANTENNA, 1),
+ 	WCN36XX_CFG_VAL(CURRENT_RX_ANTENNA, 1),
+@@ -646,9 +670,20 @@
+ 		cfg_elements = ARRAY_SIZE(wcn36xx_cfg_vals);
+ 	}
+ 
++	wcn36xx_info("rf_id 0x%x, %s cfg table (%d entries), ra_start_rate override %d\n",
++		     wcn->rf_id,
++		     wcn->rf_id == RF_IRIS_WCN3680 ? "wcn3680" : "generic",
++		     cfg_elements, ra_start_rate);
++
+ 	for (i = 0; i < cfg_elements; i++) {
+-		ret = put_cfg_tlv_u32(wcn, &len, cfg_vals[i].cfg_id,
+-				      cfg_vals[i].value);
++		u32 value = cfg_vals[i].value;
++
++		if (ra_start_rate >= 0 &&
++		    wcn->rf_id != RF_IRIS_WCN3680 &&
++		    cfg_vals[i].cfg_id == WCN36XX_HAL_CFG_ENABLE_DYNAMIC_RA_START_RATE)
++			value = ra_start_rate;
++
++		ret = put_cfg_tlv_u32(wcn, &len, cfg_vals[i].cfg_id, value);
+ 		if (ret)
+ 			goto out;
+ 	}
+@@ -2433,7 +2468,8 @@
+ 	mutex_lock(&wcn->hal_mutex);
+ 	INIT_HAL_MSG(msg_body, WCN36XX_HAL_FEATURE_CAPS_EXCHANGE_REQ);
+ 
+-	wcn36xx_firmware_set_feat_caps(msg_body.feat_caps, STA_POWERSAVE);
++	if (wcn->rf_id != RF_IRIS_WCN3620 || !wcn3620_disable_ps)
++		wcn36xx_firmware_set_feat_caps(msg_body.feat_caps, STA_POWERSAVE);
+ 	if (wcn->rf_id == RF_IRIS_WCN3680) {
+ 		wcn36xx_firmware_set_feat_caps(msg_body.feat_caps, DOT11AC);
+ 		wcn36xx_firmware_set_feat_caps(msg_body.feat_caps, WLAN_CH144);

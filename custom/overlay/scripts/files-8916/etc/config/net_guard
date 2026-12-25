@@ -1,0 +1,7 @@
+config net_guard 'main'
+	option enabled '1'
+	option interval '300'
+	option fail_threshold '5'
+	option boot_delay '180'
+	option upstream ''
+	option external '223.5.5.5 114.114.114.114'
