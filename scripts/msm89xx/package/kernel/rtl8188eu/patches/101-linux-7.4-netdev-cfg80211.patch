@@ -1,0 +1,107 @@
+diff --git a/os_dep/linux/ioctl_cfg80211.c b/os_dep/linux/ioctl_cfg80211.c
+index f8e97ba..2db909d 100644
+--- a/os_dep/linux/ioctl_cfg80211.c
++++ b/os_dep/linux/ioctl_cfg80211.c
+@@ -1678,13 +1678,18 @@ static int cfg80211_rtw_add_key(struct wiphy *wiphy,
+         , int link_id
+ #endif
+ 	, u8 key_index
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) || defined(COMPAT_KERNEL_RELEASE)
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	, enum nl80211_key_type key_type
++#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) || defined(COMPAT_KERNEL_RELEASE)
+ 	, bool pairwise
+ #endif
+ 	, const u8 *mac_addr, struct key_params *params)
+ {
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)) || defined(BUILD_OPENWRT)
+ 	struct net_device *ndev = wdev->netdev;
++#endif
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
+ #endif
+ 	char *alg_name;
+ 	u32 param_len;
+@@ -1833,7 +1838,9 @@ static int cfg80211_rtw_get_key(struct wiphy *wiphy,
+         , int link_id
+ #endif
+ 	, u8 keyid
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) || defined(COMPAT_KERNEL_RELEASE)
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	, enum nl80211_key_type key_type
++#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) || defined(COMPAT_KERNEL_RELEASE)
+ 	, bool pairwise
+ #endif
+ 	, const u8 *mac_addr, void *cookie
+@@ -1853,6 +1860,9 @@ static int cfg80211_rtw_get_key(struct wiphy *wiphy,
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)) || defined(BUILD_OPENWRT)
+ 	struct net_device *ndev = wdev->netdev;
++#endif
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
+ #endif
+ 	_adapter *adapter = (_adapter *)rtw_netdev_priv(ndev);
+ 	struct security_priv *sec = &adapter->securitypriv;
+@@ -2008,7 +2018,9 @@ static int cfg80211_rtw_del_key(struct wiphy *wiphy,
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+         int link_id,
+ #endif
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) || defined(COMPAT_KERNEL_RELEASE)
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++				u8 key_index, enum nl80211_key_type key_type, const u8 *mac_addr)
++#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) || defined(COMPAT_KERNEL_RELEASE)
+ 				u8 key_index, bool pairwise, const u8 *mac_addr)
+ #else	/* (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37)) */
+ 				u8 key_index, const u8 *mac_addr)
+diff --git a/os_dep/linux/os_intfs.c b/os_dep/linux/os_intfs.c
+index abc2eb2..69cef81 100644
+--- a/os_dep/linux/os_intfs.c
++++ b/os_dep/linux/os_intfs.c
+@@ -1344,9 +1344,21 @@ u16 rtw_recv_select_queue(struct sk_buff *skb)
+ 
+ #endif
+ 
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++static int rtw_netdev_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
++				     void __user *data, int cmd)
++{
++	return rtw_ioctl(dev, ifr, cmd);
++}
++#endif
++
+ static u8 is_rtw_ndev(struct net_device *ndev)
+ {
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29))
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	return ndev->netdev_ops
++		&& ndev->netdev_ops->ndo_siocdevprivate
++		&& ndev->netdev_ops->ndo_siocdevprivate == rtw_netdev_siocdevprivate;
++#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 29))
+ 	return ndev->netdev_ops
+ 		&& ndev->netdev_ops->ndo_do_ioctl
+ 		&& ndev->netdev_ops->ndo_do_ioctl == rtw_ioctl;
+@@ -1434,7 +1446,11 @@ static const struct net_device_ops rtw_netdev_ops = {
+ #endif
+ 	.ndo_set_mac_address = rtw_net_set_mac_address,
+ 	.ndo_get_stats = rtw_net_get_stats,
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	.ndo_siocdevprivate = rtw_netdev_siocdevprivate,
++#else
+ 	.ndo_do_ioctl = rtw_ioctl,
++#endif
+ };
+ #endif
+ 
+@@ -2695,7 +2711,11 @@ static const struct net_device_ops rtw_netdev_vir_if_ops = {
+ 	.ndo_start_xmit = rtw_xmit_entry,
+ 	.ndo_set_mac_address = rtw_net_set_mac_address,
+ 	.ndo_get_stats = rtw_net_get_stats,
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)) || defined(BUILD_OPENWRT)
++	.ndo_siocdevprivate = rtw_netdev_siocdevprivate,
++#else
+ 	.ndo_do_ioctl = rtw_ioctl,
++#endif
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
+ 	.ndo_select_queue	= rtw_select_queue,
+ #endif
