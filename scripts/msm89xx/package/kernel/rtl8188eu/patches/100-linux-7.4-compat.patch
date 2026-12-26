@@ -1,0 +1,108 @@
+--- a/core/rtw_br_ext.c
++++ b/core/rtw_br_ext.c
+@@ -83,13 +83,25 @@
+ -----------------------------------------------------------------*/
+ 
+ 
++/* Linux 7.4 hides the PPPoE trailing flexible arrays from kernel code;
++ * compute the byte right after the fixed header manually instead. */
++static __inline__ unsigned char *__nat25_pppoe_hdr_tag(struct pppoe_hdr *ph)
++{
++	return (unsigned char *)(ph + 1);
++}
++
++static __inline__ unsigned char *__nat25_pppoe_tag_data(struct pppoe_tag *tag)
++{
++	return (unsigned char *)(tag + 1);
++}
++
+ /* Find a tag in pppoe frame and return the pointer */
+ static __inline__ unsigned char *__nat25_find_pppoe_tag(struct pppoe_hdr *ph, unsigned short type)
+ {
+ 	unsigned char *cur_ptr, *start_ptr;
+ 	unsigned short tagLen, tagType;
+ 
+-	start_ptr = cur_ptr = (unsigned char *)ph->tag;
++	start_ptr = cur_ptr = __nat25_pppoe_hdr_tag(ph);
+ 	while ((cur_ptr - start_ptr) < ntohs(ph->length)) {
+ 		/* prevent un-alignment access */
+ 		tagType = (unsigned short)((cur_ptr[0] << 8) + cur_ptr[1]);
+@@ -115,12 +127,12 @@
+ 
+ 	skb_put(skb, data_len);
+ 	/* have a room for new tag */
+-	memmove(((unsigned char *)ph->tag + data_len), (unsigned char *)ph->tag, ntohs(ph->length));
++	memmove((__nat25_pppoe_hdr_tag(ph) + data_len), __nat25_pppoe_hdr_tag(ph), ntohs(ph->length));
+ 	ph->length = htons(ntohs(ph->length) + data_len);
+ #if (defined __GNUC__) && (__GNUC__ > 10)
+     #pragma GCC diagnostic ignored "-Wstringop-overread"
+ #endif
+-	memcpy((unsigned char *)ph->tag, tag, data_len);
++	memcpy(__nat25_pppoe_hdr_tag(ph), tag, data_len);
+ #if (defined __GNUC__) && (__GNUC__ > 10)
+     #pragma GCC diagnostic pop
+ #endif
+@@ -897,6 +909,15 @@
+ 		}
+ 	}
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++	/* Linux 7.4 removed the IPX/AppleTalk UAPI structs (elapaarp/ddpehdr),
++	 * so this legacy bridge translation branch cannot be built anymore. */
++	else if ((protocol == __constant_htons(ETH_P_IPX)) ||
++		 (protocol == __constant_htons(ETH_P_ATALK)) ||
++		 (protocol == __constant_htons(ETH_P_AARP))) {
++		return -1;
++	}
++#else
+ 	/*---------------------------------------------------*/
+ 	/*         Handle IPX and Apple Talk frame          */
+ 	/*---------------------------------------------------*/
+@@ -1122,6 +1143,7 @@
+ 
+ 		return -1;
+ 	}
++#endif
+ 
+ 	/*---------------------------------------------------*/
+ 	/*                Handle PPPoE frame                */
+@@ -1154,8 +1176,8 @@
+ 								return -1;
+ 							}
+ 
+-							memcpy(tag->tag_data + MAGIC_CODE_LEN + RTL_RELAY_TAG_LEN,
+-							       pOldTag->tag_data, old_tag_len);
++							memcpy(__nat25_pppoe_tag_data(tag) + MAGIC_CODE_LEN + RTL_RELAY_TAG_LEN,
++							       __nat25_pppoe_tag_data(pOldTag), old_tag_len);
+ 
+ 							if (skb_pull_and_merge(skb, (unsigned char *)pOldTag, TAG_HDR_LEN + old_tag_len) < 0) {
+ 								DEBUG_ERR("call skb_pull_and_merge() failed in PADI/R packet!\n");
+@@ -1168,9 +1190,9 @@
+ 						tag->tag_len = htons(MAGIC_CODE_LEN + RTL_RELAY_TAG_LEN + old_tag_len);
+ 
+ 						/* insert the magic_code+client mac in relay tag */
+-						pMagic = (unsigned short *)tag->tag_data;
++						pMagic = (unsigned short *)__nat25_pppoe_tag_data(tag);
+ 						*pMagic = htons(MAGIC_CODE);
+-						memcpy(tag->tag_data + MAGIC_CODE_LEN, skb->data + ETH_ALEN, ETH_ALEN);
++						memcpy(__nat25_pppoe_tag_data(tag) + MAGIC_CODE_LEN, skb->data + ETH_ALEN, ETH_ALEN);
+ 
+ 						/* Add relay tag */
+ 						if (__nat25_add_pppoe_tag(skb, tag) < 0)
+@@ -1231,14 +1253,14 @@
+ 						return -1;
+ 					}
+ 
+-					pMagic = (unsigned short *)tag->tag_data;
++					pMagic = (unsigned short *)__nat25_pppoe_tag_data(tag);
+ 					if (ntohs(*pMagic) != MAGIC_CODE) {
+ 						DEBUG_ERR("Can't find MAGIC_CODE in %s packet!\n",
+ 							(ph->code == PADO_CODE ? "PADO" : "PADS"));
+ 						return -1;
+ 					}
+ 
+-					memcpy(skb->data, tag->tag_data + MAGIC_CODE_LEN, ETH_ALEN);
++					memcpy(skb->data, __nat25_pppoe_tag_data(tag) + MAGIC_CODE_LEN, ETH_ALEN);
+ 
+ 					if (tagLen > MAGIC_CODE_LEN + RTL_RELAY_TAG_LEN)
+ 						offset = TAG_HDR_LEN;
